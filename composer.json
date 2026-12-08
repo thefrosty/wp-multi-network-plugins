@@ -17,7 +17,7 @@
     "source": "https://github.com/thefrosty/wp-multi-network-plugins"
   },
   "require": {
-    "php": "^8.3",
+    "php": "^8.4",
     "composer/installers": "^2.0",
     "symfony/http-foundation": "^7.3.4 || ^8.1.11"
   },
@@ -34,16 +34,12 @@
     }
   },
   "scripts": {
-    "phpcs": "vendor/bin/phpcs --standard=phpcs.xml",
-    "phpstan": "vendor/bin/phpstan analyse --memory-limit=1G",
-    "rector:dry": "vendor/bin/rector process --dry-run",
-    "rector": "vendor/bin/rector process"
+    "phpcs": "vendor/bin/phpcs --standard=phpcs.xml"
   },
   "config": {
     "allow-plugins": {
       "composer/installers": true,
       "dealerdirect/phpcodesniffer-composer-installer": true,
-      "phpstan/extension-installer": true,
       "roots/wordpress-core-installer": true
     },
     "sort-packages": true

@@ -8,6 +8,7 @@ declare(strict_types=1);
  * Plugin Name: WP Multi Network Plugins
  * Description: Plugin lists for global multisite networks.
  * Version: 0.1.3
+ * Requires PHP: 8.4
  * Author: Austin Passy
  * Author URI: https://github.com/thefrosty
  */
@@ -24,6 +25,6 @@ add_action('muplugins_loaded', static function (): void {
     Plugins::addCacheInvalidationHooks();
 
     if (is_network_admin()) {
-        (new Plugins(Request::createFromGlobals()))->addHooks();
+        new Plugins(Request::createFromGlobals())->addHooks();
     }
 }, 20);
