@@ -12,6 +12,7 @@ use function add_action;
 use function add_filter;
 use function apply_filters;
 use function constant;
+use function count;
 use function defined;
 use function delete_site_transient;
 use function esc_attr;
@@ -20,13 +21,15 @@ use function esc_html__;
 use function esc_url;
 use function filter_var;
 use function get_admin_url;
-use function get_blog_details;
 use function get_blog_option;
 use function get_site_transient;
 use function get_sites;
 use function in_array;
 use function is_array;
+use function is_network_admin;
 use function is_plugin_active_for_network;
+use function is_string;
+use function md5;
 use function printf;
 use function sanitize_html_class;
 use function sanitize_key;
@@ -36,7 +39,6 @@ use function wp_add_inline_script;
 use function wp_enqueue_script;
 use function wp_kses;
 use function wp_register_script;
-use function wp_unslash;
 use const FILTER_VALIDATE_BOOLEAN;
 use const WEEK_IN_SECONDS;
 
@@ -46,13 +48,18 @@ use const WEEK_IN_SECONDS;
  */
 class Plugins
 {
-    public const array ALLOWED_PLUGIN_STATUS = ['all', 'active', 'inactive'];
+    public const string PLUGIN_STATUS_ALL = 'all';
+    public const array ALLOWED_PLUGIN_STATUS = [self::PLUGIN_STATUS_ALL, 'active', 'inactive'];
     public const string COLUMN = 'active_sites';
+    public const string HANDLE = 'wp-multi-network-plugins';
+    public const string QUERY_PLUGIN_STATUS = 'plugin_status';
+    public const string SITES_LIST_ID_PREFIX = 'siteslist_';
     public const string TRANSIENT = 'blogs_plugins';
     public const array WP_KSES_ALLOWED_HTML = [
         'br' => [],
         'span' => [
             'class' => [],
+            'style' => [],
         ],
         'ul' => [
             'class' => [],
@@ -65,15 +72,28 @@ class Plugins
         ],
         'a' => [
             'href' => [],
-            'onclick' => [],
             'title' => [],
         ],
         'p' => [
             'data-toggle-id' => [],
-            'onclick' => [],
             'style' => [],
         ],
     ];
+
+    /**
+     * Hooks that change which plugins are active on which sites, or the sites themselves, and so clear the cache.
+     */
+    public const array CACHE_INVALIDATION_HOOKS = [
+        'update_option_active_plugins',
+        'update_option_blogname',
+        'wp_initialize_site',
+        'wp_uninitialize_site',
+        'archive_blog',
+        'unarchive_blog',
+        'make_delete_blog',
+        'make_undelete_blog',
+    ];
+
     /**
      * Value to get sites in the Network.
      * @var int $sites_limit
@@ -81,7 +101,7 @@ class Plugins
     private int $sites_limit = 10000;
     /**
      * Member variable to store data about active plugins for each blog.
-     * @var array<int, array<string, mixed>> $blogs_plugins
+     * @var array<int, array{blogname: string, archived: bool, deleted: bool, active_plugins: string[]}> $blogs_plugins
      */
     private array $blogs_plugins = [];
 
@@ -89,7 +109,7 @@ class Plugins
      * Plugins constructor.
      * @param Request $request
      */
-    public function __construct(protected Request $request)
+    public function __construct(protected readonly Request $request)
     {
         $this->sites_limit = (int)apply_filters('wp_multi_network_sites_limit', $this->sites_limit);
     }
@@ -103,12 +123,21 @@ class Plugins
     }
 
     /**
+     * Clear the cache whenever a site's active plugins change, or a site is added, removed, archived or deleted.
+     * Registered in every context (front end, admin, WP-CLI, cron, REST), not only in the network admin.
+     */
+    public static function addCacheInvalidationHooks(): void
+    {
+        foreach (self::CACHE_INVALIDATION_HOOKS as $hook) {
+            add_action($hook, [self::class, 'deleteSiteTransient'], 10, 0);
+        }
+    }
+
+    /**
      * Initialize the class.
      */
     public function addHooks(): void
     {
-        add_action('activated_plugin', [$this, 'activatedDeactivated']);
-        add_action('deactivated_plugin', [$this, 'activatedDeactivated']);
         add_action('load-plugins.php', function (): void {
             if (!$this->isDebug()) {
                 return;
@@ -123,16 +152,6 @@ class Plugins
     }
 
     /**
-     * On plugin Activation/Deactivation, force refresh the cache.
-     */
-    public function activatedDeactivated(): void
-    {
-        add_action('shutdown', function (): void {
-            $this->getSitesPlugins(true);
-        });
-    }
-
-    /**
      * Print Network Admin Notices to inform, that the transient are deleted.
      */
     public function noticeAboutClearCache(): void
@@ -140,7 +159,7 @@ class Plugins
         printf(
             '<div class="notice notice-info is-dismissible"><p>%s</p></div>',
             esc_html__(
-                'WP Multi Network: plugin usage information is not cached while `WP_DEBUG` is true.',
+                'WP Multi Network: plugin usage information is not cached while WP_DEBUG is true.',
                 'wp-multi-network-plugins'
             )
         );
@@ -153,17 +172,12 @@ class Plugins
      */
     public function addPluginsColumn(array $columns): array
     {
-        // phpcs:disable WordPress.Security.NonceVerification.Recommended
-        if ($this->request->query->has('plugin_status')) {
-            $status = esc_attr(wp_unslash(sanitize_key($this->request->query->get('plugin_status'))));
+        $status = $this->request->query->all()[self::QUERY_PLUGIN_STATUS] ?? self::PLUGIN_STATUS_ALL;
+        if (!is_string($status) || !in_array(sanitize_key($status), self::ALLOWED_PLUGIN_STATUS, true)) {
+            return $columns;
         }
 
-        if (
-            !$this->request->query->has('plugin_status') ||
-            (isset($status) && in_array($status, self::ALLOWED_PLUGIN_STATUS, true))
-        ) {
-            $columns[self::COLUMN] = _x('Usage', 'column name', 'wp-multi-network-plugins');
-        } // phpcs:enable
+        $columns[self::COLUMN] = _x('Usage', 'column name', 'wp-multi-network-plugins');
 
         return $columns;
     }
@@ -179,60 +193,55 @@ class Plugins
             return;
         }
 
-        $output = '';
         if (is_plugin_active_for_network($plugin_file)) {
-            $output .= sprintf(
-                '<span style="white-space:nowrap">%s</span>',
-                esc_html__('Network Active', 'wp-multi-network-plugins')
-            );
-        } else {
-            // Is this plugin active on any sites in this network.
-            $active_on_blogs = $this->isPluginActiveOnSites($plugin_file);
-            if (empty($active_on_blogs)) {
-                $output .= sprintf(
-                    '<span style="white-space:nowrap">%s</span>',
-                    esc_html__('Not Active', 'wp-multi-network-plugins')
-                );
-            } else {
-                $active_count = count($active_on_blogs);
-
-                $output .= sprintf(
-                    // phpcs:disable Generic.Files.LineLength.TooLong
-                    '<p data-toggle-id="siteslist_%2$s" onclick="toggleSiteList(this);" style="cursor: pointer"><span class="dashicons dashicons-arrow-right">&nbsp;</span>%1$s</p>',
-                    sprintf(
-                    // Translators: The placeholder will be replaced by the count of sites there use that plugin.
-                        _n('Active on %d site', 'Active on %d sites', $active_count, 'wp-multi-network-plugins'),
-                        $active_count
-                    ),
-                    esc_attr($plugin_file)
-                );
-                $output .= sprintf(
-                    '<ul id="siteslist_%s" class="siteslist" style="display: %s">',
-                    esc_attr($plugin_file),
-                    $active_count >= 4 ? 'none' : 'block'
-                );
-                foreach ($active_on_blogs as $site_id => $site) {
-                    if ($this->isArchived($site_id)) {
-                        $class = 'site-archived';
-                        $hint = ', ' . __('Archived', 'wp-multi-network-plugins');
-                    }
-                    if ($this->isDeleted($site_id)) {
-                        $class = 'site-deleted';
-                        $hint = ', ' . __('Deleted', 'wp-multi-network-plugins');
-                    }
-                    $output .= sprintf(
-                    // phpcs:disable Generic.Files.LineLength.TooLong
-                        '<li class="%1$s" title="Blog ID: %2$s"><span class="non-breaking"><a href="%3$s">%4$s%5$s</a></span></li>',
-                        sanitize_html_class($class ?? ''),
-                        esc_attr((string)$site_id),
-                        esc_url(get_admin_url($site_id, 'plugins.php')),
-                        esc_html($site['name']),
-                        esc_html($hint ?? '')
-                    );
-                }
-                $output .= '</ul>';
-            }
+            echo wp_kses($this->noWrap(__('Network Active', 'wp-multi-network-plugins')), self::WP_KSES_ALLOWED_HTML);
+            return;
         }
+
+        // Is this plugin active on any sites in this network.
+        $active_on_blogs = $this->isPluginActiveOnSites($plugin_file);
+        if ($active_on_blogs === []) {
+            echo wp_kses($this->noWrap(__('Not Active', 'wp-multi-network-plugins')), self::WP_KSES_ALLOWED_HTML);
+            return;
+        }
+
+        $active_count = count($active_on_blogs);
+        $list_id = self::SITES_LIST_ID_PREFIX . md5($plugin_file);
+
+        $output = sprintf(
+            '<p data-toggle-id="%2$s" style="cursor:pointer">' .
+            '<span class="dashicons dashicons-arrow-right"></span>%1$s</p>',
+            esc_html(
+                sprintf(
+                    // Translators: The placeholder will be replaced by the count of sites there use that plugin.
+                    _n('Active on %d site', 'Active on %d sites', $active_count, 'wp-multi-network-plugins'),
+                    $active_count
+                )
+            ),
+            esc_attr($list_id)
+        );
+        $output .= sprintf('<ul id="%s" class="siteslist" style="display:none">', esc_attr($list_id));
+        foreach ($active_on_blogs as $site_id => $site) {
+            $class = '';
+            $hint = '';
+            if ($site['archived']) {
+                $class = 'site-archived';
+                $hint = ', ' . __('Archived', 'wp-multi-network-plugins');
+            }
+            if ($site['deleted']) {
+                $class = 'site-deleted';
+                $hint = ', ' . __('Deleted', 'wp-multi-network-plugins');
+            }
+            $output .= sprintf(
+                '<li class="%1$s" title="Blog ID: %2$s"><a href="%3$s">%4$s%5$s</a></li>',
+                sanitize_html_class($class),
+                esc_attr((string)$site_id),
+                esc_url(get_admin_url($site_id, 'plugins.php')),
+                esc_html($site['name']),
+                esc_html($hint)
+            );
+        }
+        $output .= '</ul>';
 
         echo wp_kses($output, self::WP_KSES_ALLOWED_HTML);
     }
@@ -243,60 +252,45 @@ class Plugins
      */
     public function adminEnqueueScripts(string $hook_suffix): void
     {
-        if ($hook_suffix !== 'plugins.php') {
+        if ($hook_suffix !== 'plugins.php' || !is_network_admin()) {
             return;
         }
 
-        wp_register_script('wp-multi-network-plugins', '', args: ['in_footer' => true]); // phpcs:ignore
-        wp_enqueue_script('wp-multi-network-plugins');
+        // phpcs:ignore WordPress.WP.EnqueuedResourceParameters.MissingVersion
+        wp_register_script(self::HANDLE, '', args: ['in_footer' => true]);
+        wp_enqueue_script(self::HANDLE);
         $script = <<<'SCRIPT'
-document.addEventListener( 'DOMContentLoaded', function() {
-  const sitesLists = document.querySelectorAll(`[id^="siteslist_"]`);
-  if (sitesLists) {
-    sitesLists.forEach(sitesList => {
-      sitesList.style.display = 'none';
-    })
-  }
+document.addEventListener('click', function (event) {
+  const toggle = event.target.closest('[data-toggle-id]');
+  if (!toggle) return;
+  const list = document.getElementById(toggle.getAttribute('data-toggle-id'));
+  const icon = toggle.firstElementChild;
+  if (!list || !icon) return;
+  const open = list.style.display === 'none';
+  list.style.display = open ? 'block' : 'none';
+  icon.classList.toggle('dashicons-arrow-right', !open);
+  icon.classList.toggle('dashicons-arrow-down', open);
 });
-function toggleSiteList(plugin) {
-  const id = plugin.getAttribute('data-toggle-id');
-  if (!id) return;
-  const element = document.getElementById(id);
-  if (!element) return;
-  const child = plugin.firstElementChild;
-  if (child.classList.contains('dashicons-arrow-right')) {
-    child.classList.remove('dashicons-arrow-right');
-    child.classList.add('dashicons-arrow-down');
-  } else {
-    child.classList.remove('dashicons-arrow-down');
-    child.classList.add('dashicons-arrow-right');
-  }
-  if (element.style.display === 'none') {
-    element.style.display = 'block';
-  } else {
-    element.style.display = 'none';
-  }
-}
 SCRIPT;
-        wp_add_inline_script('wp-multi-network-plugins', $script);
+        wp_add_inline_script(self::HANDLE, $script);
     }
 
     /**
      * Is plugin active in site(s).
      * @param string $plugin_file The plugin file.
-     * @return array<int, array<string, string>>
+     * @return array<int, array{name: string, archived: bool, deleted: bool}>
      */
     protected function isPluginActiveOnSites(string $plugin_file): array
     {
-        $blogs_plugins_data = $this->getSitesPlugins();
         $active_in_plugins = [];
-        foreach ($blogs_plugins_data as $blog_id => $data) {
+        foreach ($this->getSitesPlugins() as $blog_id => $data) {
             if (!in_array($plugin_file, $data['active_plugins'], true)) {
                 continue;
             }
             $active_in_plugins[$blog_id] = [
                 'name' => $data['blogname'],
-                'path' => $data['path'],
+                'archived' => $data['archived'],
+                'deleted' => $data['deleted'],
             ];
         }
 
@@ -304,73 +298,50 @@ SCRIPT;
     }
 
     /**
-     * Gets an array of site data including active plugins.
-     * @param bool $force Force re-cache.
-     * @return array<int, array<string, mixed>>
+     * Gets an array of site data including active plugins: from memory, then the site transient, then the database.
+     * @param bool $force Skip both caches and rebuild from the database.
+     * @return array<int, array{blogname: string, archived: bool, deleted: bool, active_plugins: string[]}>
      */
     protected function getSitesPlugins(bool $force = false): array
     {
-        if (!is_array($this->blogs_plugins) || $this->blogs_plugins !== []) {
+        if (!$force && $this->blogs_plugins !== []) {
             return $this->blogs_plugins;
         }
 
-        $blogs_plugins = get_site_transient(self::TRANSIENT);
-        if ($force || $blogs_plugins === false) {
-            $blogs_plugins = [];
-
-            $blogs = get_sites(['number' => $this->sites_limit]);
-
-            /**
-             * Data to each site of the network, blogs.
-             * @var \WP_Site $blog
-             */
-            foreach ($blogs as $blog) {
-                $blog_id = (int)$blog->blog_id;
-
-                $blogs_plugins[$blog_id] = $blog->to_array();
-                // Add dynamic properties.
-                $blogs_plugins[$blog_id]['blogname'] = $blog->blogname;
-                $blogs_plugins[$blog_id]['active_plugins'] = [];
-                // Get active plugins.
-                $plugins = get_blog_option($blog_id, 'active_plugins');
-                if ($plugins) {
-                    foreach ($plugins as $plugin_file) {
-                        $blogs_plugins[$blog_id]['active_plugins'][] = $plugin_file;
-                    }
-                }
-            }
-
-            if (!$this->isDebug()) {
-                if ($force) {
-                    self::deleteSiteTransient();
-                }
-                set_site_transient(self::TRANSIENT, $blogs_plugins, WEEK_IN_SECONDS);
-            }
-            $this->blogs_plugins = $blogs_plugins;
+        $cached = $force ? false : get_site_transient(self::TRANSIENT);
+        if (is_array($cached)) {
+            $this->blogs_plugins = $cached;
+            return $this->blogs_plugins;
         }
 
-        // Data should be here, if loaded from transient or DB.
+        $blogs_plugins = [];
+        /** @var \WP_Site $blog */
+        foreach (get_sites(['number' => $this->sites_limit]) as $blog) {
+            $blog_id = (int)$blog->blog_id;
+            $plugins = get_blog_option($blog_id, 'active_plugins');
+            $blogs_plugins[$blog_id] = [
+                'blogname' => (string)$blog->blogname,
+                'archived' => (bool)$blog->archived,
+                'deleted' => (bool)$blog->deleted,
+                'active_plugins' => is_array($plugins) ? $plugins : [],
+            ];
+        }
+
+        if (!$this->isDebug()) {
+            set_site_transient(self::TRANSIENT, $blogs_plugins, WEEK_IN_SECONDS);
+        }
+        $this->blogs_plugins = $blogs_plugins;
+
         return $this->blogs_plugins;
     }
 
     /**
-     * Check, if the status of the site archived.
-     * @param int|string $site_id ID of the site.
-     * @return bool
+     * Wrap text so it doesn't break across lines.
+     * @param string $text The text to wrap.
      */
-    private function isArchived(int|string $site_id): bool
+    private function noWrap(string $text): string
     {
-        return (bool)get_blog_details((int)$site_id)->archived;
-    }
-
-    /**
-     * Check, if the status of the site deleted.
-     * @param int|string $site_id ID of the site.
-     * @return bool
-     */
-    private function isDeleted(int|string $site_id): bool
-    {
-        return (bool)get_blog_details((int)$site_id)->deleted;
+        return sprintf('<span style="white-space:nowrap">%s</span>', esc_html($text));
     }
 
     /**

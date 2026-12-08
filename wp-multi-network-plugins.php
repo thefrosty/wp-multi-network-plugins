@@ -16,7 +16,14 @@ use Symfony\Component\HttpFoundation\Request;
 use TheFrosty\WpMultiNetworkPlugins\Plugins;
 
 add_action('muplugins_loaded', static function (): void {
-    if (is_blog_admin() || is_network_admin()) {
+    if (!is_multisite()) {
+        return;
+    }
+
+    // Clear the cache wherever plugins or sites change (admin, WP-CLI, cron, REST), not only in the network admin.
+    Plugins::addCacheInvalidationHooks();
+
+    if (is_network_admin()) {
         (new Plugins(Request::createFromGlobals()))->addHooks();
     }
 }, 20);
