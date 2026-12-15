@@ -99,6 +99,7 @@ class Plugins
      * @var int $sites_limit
      */
     private int $sites_limit = 10000;
+
     /**
      * Member variable to store data about active plugins for each blog.
      * @var array<int, array{blogname: string, archived: bool, deleted: bool, active_plugins: string[]}> $blogs_plugins
