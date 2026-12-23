@@ -57,7 +57,15 @@ class Plugins
     public const string TRANSIENT = 'blogs_plugins';
     public const array WP_KSES_ALLOWED_HTML = [
         'br' => [],
+        'button' => [
+            'aria-controls' => [],
+            'aria-expanded' => [],
+            'class' => [],
+            'data-toggle-id' => [],
+            'type' => [],
+        ],
         'span' => [
+            'aria-hidden' => [],
             'class' => [],
             'style' => [],
         ],
@@ -73,10 +81,6 @@ class Plugins
         'a' => [
             'href' => [],
             'title' => [],
-        ],
-        'p' => [
-            'data-toggle-id' => [],
-            'style' => [],
         ],
     ];
 
@@ -210,8 +214,9 @@ class Plugins
         $list_id = self::SITES_LIST_ID_PREFIX . md5($plugin_file);
 
         $output = sprintf(
-            '<p data-toggle-id="%2$s" style="cursor:pointer">' .
-            '<span class="dashicons dashicons-arrow-right"></span>%1$s</p>',
+            '<button type="button" class="button-link" data-toggle-id="%2$s"' .
+            ' aria-controls="%2$s" aria-expanded="false">' .
+            '<span class="dashicons dashicons-arrow-right" aria-hidden="true"></span>%1$s</button>',
             esc_html(
                 sprintf(
                     // Translators: The placeholder will be replaced by the count of sites there use that plugin.
@@ -269,6 +274,7 @@ document.addEventListener('click', function (event) {
   if (!list || !icon) return;
   const open = list.style.display === 'none';
   list.style.display = open ? 'block' : 'none';
+  toggle.setAttribute('aria-expanded', String(open));
   icon.classList.toggle('dashicons-arrow-right', !open);
   icon.classList.toggle('dashicons-arrow-down', open);
 });
